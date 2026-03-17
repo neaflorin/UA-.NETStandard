@@ -106,5 +106,41 @@ namespace Opc.Ua
         /// In case true, the client should provide it's own valid TLS certificate to the TLS layer for the connection to succeed.
         /// </summary>
         public bool HttpsMutualTls { get; set; }
+
+        /// <summary>
+        /// Maximum Client Channels
+        /// The listener reserves this number of sockets for connections using this reverse listener. 
+        /// This number of channels is shared among all reverse connecting servers.
+        /// If the number is exceeded, the new connections from servers will fail, thus also the client cannot establish more connections (e.g. as Sessions) via this reverse listener.
+        /// </summary>
+        public uint MaxClientChannels { get; set; }
+
+        /// <summary>
+        /// Maximum Anonymous Connections
+        /// Once a server opens a physical connection (socket) to a client, the connection will be "anonymous" until the server sends the reverse hello.
+        /// By sending the reverse hello, the server identifies itself and the connection is no longer Anonymous. 
+        /// Identified connections will be added to "waiting connections" from this server until a client session will use it. 
+        /// The number of anonymous channels is shared for all incoming connections from all reverse connecting servers to this listener. 
+        /// </summary>
+        public uint MaxAnonymousConnections { get; set; }
+
+        /// <summary>
+        /// Maximum Waiting Connections
+        /// The waiting connections are connections which are mapped to the server (the "reverse hello" was sent) but not yet used by a client session.
+        /// The used number of waiting connections of one server endpoint does not affect the number of waiting connections of any other server endpoint. 
+        /// </summary>
+        public uint MaxWaitingConnections { get; set; }
+
+        /// <summary>
+        /// Restriction To Single Network Interface
+        /// By default the Reverse listener will listen on all network interfaces for incoming connections. 
+        /// If listening is restricted to a single IP Address (IPV4 or IPV6) a server can connect only to the IP Address in the URL.
+        /// If listening on a specific interface the client URL shall contain an IP Address (not a name) 
+        /// </summary>
+        public bool RestrictToSingleInterface { get; set; }
+        /// <summary>
+        /// Single Network interface IP Address
+        /// </summary>
+        public string SingleNetworkInterfaceIPAddress { get; set; }
     }
 }

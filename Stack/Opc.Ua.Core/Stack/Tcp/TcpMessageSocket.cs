@@ -695,6 +695,21 @@ namespace Opc.Ua.Bindings
             return new TcpMessageSocketAsyncEventArgs();
         }
 
+        /// <summary>
+        /// Check if the channel is ReverseConnect type
+        /// </summary>
+        /// <returns></returns>
+        internal bool IsValidReverseConnect()
+        {
+            UaSCUaBinaryClientChannel? uaSCUaBinaryClientChannel = m_sink as UaSCUaBinaryClientChannel;
+            if (uaSCUaBinaryClientChannel != null)
+            {
+                //m_logger.LogWarning($"Active ReverseConnection for channel id: {uaSCUaBinaryClientChannel?.Id} endpoint: {uaSCUaBinaryClientChannel?.EndpointDescription?.EndpointUrl} - {uaSCUaBinaryClientChannel?.ChannelFull} isReverse: {uaSCUaBinaryClientChannel?.ReverseSocket}.");
+                return uaSCUaBinaryClientChannel.ReverseSocket;
+            }
+            return false;
+        }
+
         private void ShutdownAndDispose(Socket socket)
         {
             try

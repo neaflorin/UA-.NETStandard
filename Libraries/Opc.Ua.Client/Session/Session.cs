@@ -2768,7 +2768,11 @@ namespace Opc.Ua.Client
             try
             {
                 keepAliveCancellation!.Cancel();
-                await keepAliveWorker.ConfigureAwait(false);
+                lock (m_lock)
+                {
+                    //await keepAliveWorker.ConfigureAwait(false);
+                    keepAliveWorker.ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {

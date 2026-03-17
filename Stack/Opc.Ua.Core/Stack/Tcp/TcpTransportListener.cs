@@ -330,6 +330,54 @@ namespace Opc.Ua.Bindings
         public string ListenerId { get; private set; }
 
         /// <summary>
+        /// Check if has reverse connect parameters
+        /// </summary>
+        private bool HasReverseConnectParameters
+        {
+            get
+            {
+                return MaxClientChannels != 0 && MaxAnonymousConnections != 0 && MaxWaitingConnections != 0;
+            }
+        }
+
+        /// <summary>
+        /// The waiting connections available
+        /// </summary>
+        public ConcurrentDictionary<Uri, ConcurrentStack<TcpConnectionWaitingEventArgs>> WaitingConnections
+        {
+            get
+            {
+                foreach (Uri endpointUrl in m_waitingConnections.Keys)
+                {
+                    UpdateWaintingConnections(endpointUrl);
+                }
+                return m_waitingConnections;
+            }
+        }
+
+        /// <summary>
+        /// The active connections count
+        /// </summary>
+        public int ActiveConnectionsCount
+        {
+            get
+            {
+                return m_activeConnections.Count;
+            }
+        }
+
+        /// <summary>
+        /// The client channels limit reached
+        /// </summary>
+        public bool IsClientChannelsLimit
+        {
+            get
+            {
+                return m_activeConnections.Count >= MaxClientChannels;
+            }
+        }
+
+        /// <summary>
         /// Opens the listener and starts accepting connection.
         /// </summary>
         /// <param name="baseAddress">The base address.</param>
@@ -382,7 +430,22 @@ namespace Opc.Ua.Bindings
 
             m_bufferManager = new BufferManager("Server", m_quotas.MaxBufferSize, m_telemetry);
             m_channels = new ConcurrentDictionary<uint, TcpListenerChannel>();
+
             m_reverseConnectListener = settings.ReverseConnectListener;
+            if (m_reverseConnectListener)
+            {
+                MaxClientChannels = settings.MaxClientChannels;
+                MaxAnonymousConnections = settings.MaxAnonymousConnections;
+                MaxWaitingConnections = settings.MaxWaitingConnections;
+
+                m_anonymousConnections = new List<int>();
+                m_waitingConnections = new ConcurrentDictionary<Uri, ConcurrentStack<TcpConnectionWaitingEventArgs>>();
+                m_activeConnections = new ConcurrentStack<TcpConnectionWaitingEventArgs>();
+
+                RestrictToSingleNetworkInterface = settings.RestrictToSingleInterface;
+                m_singleNetworkInterfaceIPAddress = settings.SingleNetworkInterfaceIPAddress;
+            }
+
             MaxChannelCount = settings.MaxChannelCount;
 
             // save the callback to the server.
@@ -600,6 +663,21 @@ namespace Opc.Ua.Bindings
                 Exception exception = null;
                 try
                 {
+                    m_maxSockets = kSocketBacklog;
+
+                    if (m_reverseConnectListener)
+                    {
+                        if (MaxWaitingConnections != 0)
+                        {
+                            m_maxSockets = Convert.ToInt32(MaxWaitingConnections);
+                        }
+                        if (MaxClientChannels > 0 && MaxAnonymousConnections > 0)
+                        {
+                            m_maxSockets += Convert.ToInt32(MaxClientChannels);
+                            m_maxSockets += Convert.ToInt32(MaxAnonymousConnections);
+                        }
+                    }
+
                     var endpoint = new IPEndPoint(ipAddress, port);
                     m_listeningSocket = new Socket(
                         endpoint.AddressFamily,
@@ -613,7 +691,7 @@ namespace Opc.Ua.Bindings
                     args.Completed += OnAccept;
                     args.UserToken = m_listeningSocket;
                     m_listeningSocket.Bind(endpoint);
-                    m_listeningSocket.Listen(kSocketBacklog);
+                    m_listeningSocket.Listen(m_maxSockets);
 
                     m_inactivityDetectionTimer = new Timer(
                         DetectInactiveChannels,
@@ -701,6 +779,8 @@ namespace Opc.Ua.Bindings
                 m_listeningSocketIPv6?.Dispose();
                 m_listeningSocketIPv6 = null;
             }
+            m_anonymousConnections.Clear();
+            m_waitingConnections.Clear();
         }
 
         /// <summary>
@@ -740,7 +820,83 @@ namespace Opc.Ua.Bindings
                     serverUri,
                     endpointUrl,
                     channel.Socket);
-                await ConnectionWaiting(this, args).ConfigureAwait(false);
+
+                //m_logger.LogInformation("TransferListenerChannelAsync ChannelId {Id}: {ServerUri}", channelId, serverUri);
+
+                if (!HasReverseConnectParameters)
+                {
+                    await ConnectionWaiting(this, args).ConfigureAwait(false);
+                }
+                else
+                {
+                    //m_logger.LogInfo($"TransferListenerChannel with EndpointUrl: {args.EndpointUrl} {args.ServerUri} {args.Socket.Handle:X}  - {args.Accepted} started.");
+                    if (m_reverseConnectListener)
+                    {
+                        //m_logger.LogInformation($"TCP connection with EndpointUrl: {args.EndpointUrl} {args.ServerUri} {args.Socket.Handle:X}");
+
+                        IPEndPoint localEndpoint = ((IPEndPoint)args.Socket?.LocalEndpoint);
+                        IPEndPoint remoteEndpoint = ((IPEndPoint)args.Socket?.RemoteEndpoint);
+                        if (remoteEndpoint != null)
+                        {
+                            //m_logger.LogInfo($"Reverse Hello started validation for endpoint: {args.EndpointUrl} - {args.ServerUri} - {args.Accepted} on port {remoteEndpoint.Port}, AnonymousConnections count: {m_anonymousConnections.Count}");
+
+                            if (m_anonymousConnections.Contains(remoteEndpoint.Port))
+                            {
+                                m_logger.LogInformation("Remove anonymous connection on port: {Port}", remoteEndpoint.Port);
+
+                                m_anonymousConnections.Remove(remoteEndpoint.Port);
+
+                                args.Accepted = true;
+                                if (args.Accepted)
+                                {
+                                    bool bManageConnections = true;
+                                    if (RestrictToSingleNetworkInterface)
+                                    {
+                                        bManageConnections = MatchNetworkInterface(m_singleNetworkInterfaceIPAddress);
+                                    }
+
+                                    if (bManageConnections)
+                                    {
+                                        UpdateActiveConnections();
+
+                                        if (!m_waitingConnections.ContainsKey(endpointUrl))
+                                        {
+                                            if (m_waitingConnections.TryAdd(endpointUrl, new ConcurrentStack<TcpConnectionWaitingEventArgs>()))
+                                            {
+                                                m_logger.LogInformation("Add new server endpoint {EndpointUrl}:", endpointUrl.ToString());
+                                            }
+                                        }
+
+                                        ConcurrentStack<TcpConnectionWaitingEventArgs> waitingConnections;
+                                        if (m_waitingConnections.TryGetValue(endpointUrl, out waitingConnections))
+                                        {
+                                            UpdateWaintingConnections(endpointUrl);
+
+                                            waitingConnections = m_waitingConnections[endpointUrl];
+                                            if (waitingConnections.Count < MaxWaitingConnections)
+                                            {
+                                                waitingConnections.Push(args);
+                                            }
+                                        }
+
+                                        #region Log active connections
+                                        m_logger.LogInformation("Active connections count: {Count}", m_activeConnections.Count);
+                                        #endregion
+                                    }
+
+                                }
+                            }
+                            if (m_anonymousConnections.Count > MaxAnonymousConnections)
+                            {
+                                m_logger.LogWarning("Anonymous connections exceeded maximum limit.");
+                            }
+
+                            //m_logger.LogInformation($"Reverse Hello ended validation for endpoint: {args.EndpointUrl} - {args.ServerUri} on port {remoteEndpoint.Port}, AnonymousConnections count: {m_anonymousConnections.Count}");
+
+                        }
+                    }
+                }
+
                 accepted = args.Accepted;
             }
 
@@ -837,7 +993,7 @@ namespace Opc.Ua.Bindings
                         int channelCount = channels.Count;
 
                         // Remove oldest channel that does not have a session attached to it
-                        // before reaching m_maxChannelCount
+                        // before reaching MaxChannelCount
                         if (MaxChannelCount > 0 && MaxChannelCount == channelCount)
                         {
                             KeyValuePair<uint, TcpListenerChannel>[] snapshot = [.. channels];
@@ -938,8 +1094,50 @@ namespace Opc.Ua.Bindings
                                     // retry to get a channel id if it is already in use.
                                 } while (!channels.TryAdd(channelId, channel));
 
-                                // start accepting messages on the channel.
-                                channel.Attach(channelId, e.AcceptSocket);
+                                if (m_reverseConnectListener && HasReverseConnectParameters)
+                                {
+                                    //m_logger.LogInformation("OnAccept: e.ConnectSocket: socket {Available}", e.AcceptSocket.Available);
+
+                                    //if (e.AcceptSocket.Available != 0)
+                                    {
+                                        //UpdateActiveConnections();
+
+                                        if (m_activeConnections.Count <= MaxClientChannels)
+                                        {
+                                            // start accepting messages on the channel.
+                                            channel.Attach(channelId, e.AcceptSocket);
+
+                                            IPEndPoint localEndpoint = ((IPEndPoint)e?.AcceptSocket?.LocalEndPoint);
+                                            IPEndPoint remoteEndpoint = ((IPEndPoint)e?.AcceptSocket?.RemoteEndPoint);
+                                            if (localEndpoint != null && remoteEndpoint != null)
+                                            {
+                                                if (!m_anonymousConnections.Contains(remoteEndpoint.Port))
+                                                {
+                                                    m_logger.LogInformation("Add new anonymous connection on port: {Port}", remoteEndpoint.Port);
+
+                                                    m_anonymousConnections.Add(remoteEndpoint.Port);
+                                                }
+                                            }
+                                            if (m_anonymousConnections.Count > MaxAnonymousConnections)
+                                            {
+                                                m_logger.LogWarning(
+                                                    "Maximum anonymous connections is restricted to the configured limit: {Count}.",
+                                                    MaxAnonymousConnections);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            m_logger.LogWarning(
+                                                "Maximum active connections is restricted to the configured limit: {Count}.",
+                                                MaxClientChannels);
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    // start accepting messages on the channel.
+                                    channel.Attach(channelId, e.AcceptSocket);
+                                }
 
                                 channel = null;
                             }
@@ -1012,6 +1210,26 @@ namespace Opc.Ua.Bindings
         /// The maximum number of secure channels
         /// </summary>
         public int MaxChannelCount { get; private set; }
+
+        /// <summary>
+        /// the sum of all channels available for channel connections
+        /// </summary>
+        public uint MaxClientChannels { get; private set; }
+
+        /// <summary>
+        /// the sum of all anonymous connections waiting for a RHE (reverse hello)
+        /// </summary>
+        public uint MaxAnonymousConnections { get; private set; }
+
+        /// <summary>
+        /// a number of waiting connection for every configured server (i.e. RHE already processed)
+        /// </summary>
+        public uint MaxWaitingConnections { get; private set; }
+
+        /// <summary>
+        /// Restriction to a single network interface
+        /// </summary>
+        public bool RestrictToSingleNetworkInterface { get; private set; }
 
         /// <summary>
         /// Handles requests arriving from a channel.
@@ -1141,9 +1359,109 @@ namespace Opc.Ua.Bindings
             return (uint)Utils.IncrementIdentifier(ref m_lastChannelId);
         }
 
-        private readonly Lock m_lock = new();
+        /// <summary>
+        /// Update active connections
+        /// </summary>
+        private void UpdateActiveConnections()
+        {
+            #region update all server side active connections
+
+            ConcurrentStack<TcpConnectionWaitingEventArgs> notExpiredActiveConnections = new ConcurrentStack<TcpConnectionWaitingEventArgs>();
+
+            foreach (TcpConnectionWaitingEventArgs activeConnection in m_activeConnections)
+            {
+                TcpMessageSocket tcpMessageSocket = activeConnection.Socket as TcpMessageSocket;
+                if (tcpMessageSocket != null && tcpMessageSocket.Handle != -1)
+                {
+                    notExpiredActiveConnections.Push(activeConnection);
+                }
+            }
+
+            if (notExpiredActiveConnections.Count < m_activeConnections.Count)
+            {
+                m_activeConnections.Clear();
+                m_activeConnections = notExpiredActiveConnections;
+            }
+
+            #endregion
+        }
+
+        /// <summary>
+        /// Update waiting connections
+        /// </summary>
+        /// <param name="endpointUrl"></param>
+        private void UpdateWaintingConnections(Uri endpointUrl)
+        {
+            if (m_waitingConnections.ContainsKey(endpointUrl))
+            {
+                ConcurrentStack<TcpConnectionWaitingEventArgs> waitingConnections = m_waitingConnections[endpointUrl];
+                ConcurrentStack<TcpConnectionWaitingEventArgs> notExpiredWaitingConnections = new ConcurrentStack<TcpConnectionWaitingEventArgs>();
+
+                foreach (TcpConnectionWaitingEventArgs tcpWaitingConnection in waitingConnections)
+                {
+                    TcpMessageSocket tcpMessageSocket = tcpWaitingConnection.Socket as TcpMessageSocket;
+                    if (tcpMessageSocket != null && tcpMessageSocket.Handle != -1)
+                    {
+                        if (tcpMessageSocket.IsValidReverseConnect())
+                        {
+                            m_activeConnections.Push(tcpWaitingConnection);
+                            continue;
+                        }
+                        else
+                        {
+                            notExpiredWaitingConnections.Push(tcpWaitingConnection);
+                        }
+                    }
+                }
+
+                if (notExpiredWaitingConnections.Count < waitingConnections.Count)
+                {
+                    waitingConnections.Clear();
+                    m_waitingConnections[endpointUrl] = notExpiredWaitingConnections;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Check if system network cards contains the specified IP Address
+        /// </summary>
+        /// <param name="singleNetworkInterfaceIPAddress"></param>
+        /// <returns></returns>
+        private bool MatchNetworkInterface(string singleNetworkInterfaceIPAddress)
+        {
+            try
+            {
+                string ipAddressFound = string.Empty;
+                IPHostEntry hostEntry = Dns.GetHostEntry(Utils.GetHostName());
+                if (hostEntry != null)
+                {
+                    foreach (IPAddress ip in hostEntry.AddressList)
+                    {
+                        if (ip.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            if (singleNetworkInterfaceIPAddress == ip.ToString())
+                            {
+                                ipAddressFound = ip.ToString();
+                            }
+                        }
+                    }
+                }
+
+                return singleNetworkInterfaceIPAddress == ipAddressFound;
+            }
+            catch (Exception e)
+            {
+                m_logger.LogWarning(
+                        e,
+                        "The network card on IP Address: {IPAddress} is not available.", singleNetworkInterfaceIPAddress);
+            }
+
+            return false;
+
+        }
         private readonly ITelemetryContext m_telemetry;
         private readonly ILogger m_logger;
+
         private EndpointDescriptionCollection m_descriptions;
         private BufferManager m_bufferManager;
         private ChannelQuotas m_quotas;
@@ -1156,7 +1474,18 @@ namespace Opc.Ua.Bindings
         private bool m_reverseConnectListener;
         private int m_inactivityDetectPeriod;
         private Timer m_inactivityDetectionTimer;
+
+        private readonly Lock m_lock = new();
+
         private ActiveClientTracker m_activeClientTracker;
+
+        private int m_maxSockets;
+        private string m_singleNetworkInterfaceIPAddress;
+
+        private List<int> m_anonymousConnections;
+        private ConcurrentDictionary<Uri, ConcurrentStack<TcpConnectionWaitingEventArgs>> m_waitingConnections;
+        private ConcurrentStack<TcpConnectionWaitingEventArgs> m_activeConnections;
+
     }
 
     /// <summary>
