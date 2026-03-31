@@ -1392,9 +1392,9 @@ namespace Opc.Ua.Bindings
         /// <param name="endpointUrl"></param>
         private void UpdateWaintingConnections(Uri endpointUrl)
         {
-            if (m_waitingConnections.ContainsKey(endpointUrl))
+            ConcurrentStack<TcpConnectionWaitingEventArgs> waitingConnections;
+            if (m_waitingConnections.TryGetValue(endpointUrl, out waitingConnections))
             {
-                ConcurrentStack<TcpConnectionWaitingEventArgs> waitingConnections = m_waitingConnections[endpointUrl];
                 ConcurrentStack<TcpConnectionWaitingEventArgs> notExpiredWaitingConnections = new ConcurrentStack<TcpConnectionWaitingEventArgs>();
 
                 foreach (TcpConnectionWaitingEventArgs tcpWaitingConnection in waitingConnections)
