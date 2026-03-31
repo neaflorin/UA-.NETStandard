@@ -28,6 +28,9 @@
  * ======================================================================*/
 
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
 using Microsoft.Extensions.Logging;
 using Opc.Ua.Bindings;
 
@@ -79,6 +82,37 @@ namespace Opc.Ua
         }
 
         /// <summary>
+        /// Creates a new reverse listener host for a client with parameters
+        /// </summary>
+        /// <param name="url"></param>
+        /// <param name="OnConnectionWaiting"></param>
+        /// <param name="OnConnectionStatusChanged"></param>
+        /// <param name="maxClientChannels"></param>
+        /// <param name="maxAnonymousConnections"></param>
+        /// <param name="maxWaitingConnections"></param>
+        /// <param name="restrictToSingleInterface"></param>
+        /// <param name="singleNetworkInterfaceIPAddress"></param>
+        public void CreateListener(
+            Uri url,
+            ConnectionWaitingHandlerAsync OnConnectionWaiting,
+            EventHandler<ConnectionStatusEventArgs> OnConnectionStatusChanged,
+            uint maxClientChannels,
+            uint maxAnonymousConnections,
+            uint maxWaitingConnections,
+            bool restrictToSingleInterface,
+            string singleNetworkInterfaceIPAddress
+            )
+        {
+            m_maxClientChannels = maxClientChannels;
+            m_maxAnonymousConnections = maxAnonymousConnections;
+            m_maxWaitingConnections = maxWaitingConnections;
+            m_restrictToSingleInterface = restrictToSingleInterface;
+            m_singleNetworkInterfaceIPAddress = singleNetworkInterfaceIPAddress;
+
+            CreateListener(url, OnConnectionWaiting, OnConnectionStatusChanged);
+        }
+
+        /// <summary>
         /// The Url which is used by the transport listener.
         /// </summary>
         public Uri Url { get; private set; }
@@ -99,7 +133,12 @@ namespace Opc.Ua
                     NamespaceUris = null,
                     Factory = null,
                     ReverseConnectListener = true,
-                    MaxChannelCount = 0
+                    MaxChannelCount = 0,
+                    MaxClientChannels = m_maxClientChannels,
+                    MaxAnonymousConnections = m_maxAnonymousConnections,
+                    MaxWaitingConnections = m_maxWaitingConnections,
+                    RestrictToSingleInterface = m_restrictToSingleInterface,
+                    SingleNetworkInterfaceIPAddress = m_singleNetworkInterfaceIPAddress
                 };
 
                 m_logger.LogInformation("Open reverse connect listener for {Url}.", Url);
@@ -126,10 +165,134 @@ namespace Opc.Ua
             m_listener.Close();
         }
 
+        /// <summary>
+        /// Get waiting connections
+        /// </summary>
+        /// <returns></returns>
+        public List<TcpConnectionWaitingEventArgs> GetWaitingConnections()
+        {
+            List<TcpConnectionWaitingEventArgs> waitingConnections = new List<TcpConnectionWaitingEventArgs>();
+
+
+            if (m_listener != null)
+            {
+                if (m_listener is TcpTransportListener)
+                {
+                    TcpTransportListener tcpTransportListener = m_listener as TcpTransportListener;
+                    if (tcpTransportListener != null)
+                    {
+                        foreach (Uri uri in tcpTransportListener.WaitingConnections.Keys)
+                        {
+                            ConcurrentStack<TcpConnectionWaitingEventArgs> tcpConnectionWaitings = tcpTransportListener.WaitingConnections[uri];
+                            if (tcpConnectionWaitings != null)
+                            {
+                                foreach (TcpConnectionWaitingEventArgs waitingConnection in tcpConnectionWaitings)
+                                {
+                                    TcpMessageSocket tcpMessageSocket = waitingConnection.Handle as TcpMessageSocket;
+                                    if (tcpMessageSocket != null && tcpMessageSocket.Handle != -1)
+                                    {
+                                        waitingConnections.Add(waitingConnection);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return waitingConnections;
+        }
+
+        /// <summary>
+        /// Check if the maximum client channels is reached
+        /// </summary>
+        /// <returns></returns>
+        public bool IsClientChannelsLimitReached()
+        {
+            if (m_listener != null)
+            {
+                if (m_listener is TcpTransportListener)
+                {
+                    TcpTransportListener tcpTransportListener = m_listener as TcpTransportListener;
+                    if (tcpTransportListener != null)
+                    {
+                        return tcpTransportListener.IsClientChannelsLimit;
+                    }
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Get waiting connection for specified server Uri
+        /// </summary>
+        /// <param name="clientEndpointUri"></param>
+        /// <param name="serverUri"></param>
+        /// <param name="serverApplicationUri"></param>
+        /// <returns></returns>
+        public TcpConnectionWaitingEventArgs GetWaitingConnection(Uri clientEndpointUri, Uri serverUri, string serverApplicationUri)
+        {
+            if (m_listener != null)
+            {
+                if (m_listener is TcpTransportListener)
+                {
+                    TcpTransportListener tcpTransportListener = m_listener as TcpTransportListener;
+                    if (tcpTransportListener != null)
+                    {
+                        if (tcpTransportListener.EndpointUrl.Port.Equals(clientEndpointUri.Port))
+                        {
+                            ConcurrentStack<TcpConnectionWaitingEventArgs> waitingConnections =
+                                tcpTransportListener.WaitingConnections.LastOrDefault(x => x.Key == serverUri).Value;
+                            foreach (TcpConnectionWaitingEventArgs waitingConnection in waitingConnections)
+                            {
+                                TcpMessageSocket tcpMessageSocket = waitingConnection.Handle as TcpMessageSocket;
+                                if (tcpMessageSocket != null && tcpMessageSocket.Handle != -1)
+                                {
+                                    // return the first one identified as not expired
+                                    return waitingConnection;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
         private ITransportListener m_listener;
         private ConnectionWaitingHandlerAsync m_onConnectionWaiting;
         private EventHandler<ConnectionStatusEventArgs> m_onConnectionStatusChanged;
         private readonly ITelemetryContext m_telemetry;
         private readonly ILogger m_logger;
+
+        /// <summary>
+        /// the sum of all channels available for channel connections
+        /// default: 10 (should be enough for 2 servers)
+        /// </summary>
+        private uint m_maxClientChannels;
+
+        /// <summary>
+        /// the sum of all anonymous connections waiting for a RHE (reverse hello)
+        /// default: 2 (should be enough for 2 servers - each should send RHE before opening a new socket)
+        /// </summary>
+        private uint m_maxAnonymousConnections;
+
+        /// <summary>
+        /// a number of waiting connection for every configured server (i.e. RHE already processed)
+        /// default (if not configured): 5 per server
+        /// </summary>
+        private uint m_maxWaitingConnections;
+
+        /// <summary>
+        /// Restriction To Single Network Interface flag
+        /// default: false
+        /// </summary>
+        private bool m_restrictToSingleInterface;
+
+        /// <summary>
+        /// single network interface IP Address
+        /// </summary>
+        private string m_singleNetworkInterfaceIPAddress;
     }
 }

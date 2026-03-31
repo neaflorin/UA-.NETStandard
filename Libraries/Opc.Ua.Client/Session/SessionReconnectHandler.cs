@@ -31,6 +31,7 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Opc.Ua.Bindings;
 using Opc.Ua.Redaction;
 
 namespace Opc.Ua.Client
@@ -428,13 +429,32 @@ namespace Opc.Ua.Client
                         string? endpointUrl = current.Endpoint.EndpointUrl
                             ?? throw ServiceResultException.Unexpected(
                                 "Endpoint Url is null for reverse connect session RECONNECT.");
-                        ITransportWaitingConnection connection = await m_reverseConnectManager
+
+                        if (!m_reverseConnectManager.HasReverseConnectParameters)
+                        {
+                            ITransportWaitingConnection connection = await m_reverseConnectManager
                             .WaitForConnectionAsync(
                                 new Uri(endpointUrl),
                                 current.Endpoint.Server.ApplicationUri)
                             .ConfigureAwait(false);
 
-                        await current.ReconnectAsync(connection).ConfigureAwait(false);
+                            await current.ReconnectAsync(connection).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            TcpConnectionWaitingEventArgs? connection = m_reverseConnectManager.GetWaitingConnection(
+                                new Uri(endpointUrl),
+                                current.Endpoint.Server.ApplicationUri);
+
+                            if (connection != null)
+                            {
+                                await current.ReconnectAsync(connection).ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                await current.ReconnectAsync().ConfigureAwait(false);
+                            }
+                        }
                     }
                     else
                     {
@@ -519,11 +539,21 @@ namespace Opc.Ua.Client
                         string? endpointUrl = endpointDescription?.EndpointUrl
                             ?? throw ServiceResultException.Unexpected(
                                 "Endpoint Url is null for reverse connect session RECREATE.");
-                        connection = await m_reverseConnectManager
+
+                        if (!m_reverseConnectManager.HasReverseConnectParameters)
+                        {
+                            connection = await m_reverseConnectManager
                             .WaitForConnectionAsync(
                                 new Uri(endpointUrl),
                                 endpointDescription?.Server?.ApplicationUri)
                             .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            connection = m_reverseConnectManager.GetWaitingConnection(
+                                new Uri(endpointUrl),
+                                endpointDescription?.Server?.ApplicationUri);
+                        }
 
                         if (m_updateFromServer)
                         {

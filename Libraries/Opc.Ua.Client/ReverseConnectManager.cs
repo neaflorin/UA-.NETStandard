@@ -35,6 +35,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Opc.Ua.Bindings;
 
 namespace Opc.Ua.Client
 {
@@ -199,6 +200,7 @@ namespace Opc.Ua.Client
         /// <summary>
         /// Initializes the object with default values.
         /// </summary>
+        /// <param name="telemetry"></param>
         public ReverseConnectManager(ITelemetryContext telemetry)
         {
             m_telemetry = telemetry;
@@ -208,6 +210,43 @@ namespace Opc.Ua.Client
             m_endpointUrls = [];
             m_cts = new CancellationTokenSource();
         }
+
+        /// <summary>
+        /// Initializes the object with default values and parameters
+        /// </summary>
+        /// <param name="maxClientChannels"></param>
+        /// <param name="maxAnonymousConnections"></param>
+        /// <param name="maxWaitingConnections"></param>
+        /// <param name="restrictToSingleInterface"></param>
+        /// <param name="singleNetworkInterfaceIPAddress"></param>
+        /// <param name="telemetry"></param>
+        public ReverseConnectManager(
+            uint maxClientChannels,
+            uint maxAnonymousConnections,
+            uint maxWaitingConnections,
+            bool restrictToSingleInterface,
+            string singleNetworkInterfaceIPAddress,
+            ITelemetryContext telemetry) : this(telemetry)
+        {
+            m_maxClientChannels = maxClientChannels;
+            m_maxAnonymousConnections = maxAnonymousConnections;
+            m_maxWaitingConnections = maxWaitingConnections;
+            m_restrictToSingleInterface = restrictToSingleInterface;
+            m_singleNetworkInterfaceIPAddress = singleNetworkInterfaceIPAddress;
+        }
+
+        #region Properties Members
+        /// <summary>
+        /// Check if has reverse connect parameters
+        /// </summary>
+        public bool HasReverseConnectParameters
+        {
+            get
+            {
+                return m_maxClientChannels != 0 && m_maxAnonymousConnections != 0 && m_maxWaitingConnections != 0;
+            }
+        }
+        #endregion
 
         /// <summary>
         /// Dispose implementation.
@@ -628,6 +667,108 @@ namespace Opc.Ua.Client
         }
 
         /// <summary>
+        /// Check if the maximum client channels is reached
+        /// </summary>
+        /// <returns></returns>
+        public bool IsClientChannelsLimitReached()
+        {
+            lock (m_lock)
+            {
+                foreach (var host in m_endpointUrls)
+                {
+                    ReverseConnectInfo reverseConnectInfo = host.Value;
+                    if (reverseConnectInfo != null && reverseConnectInfo.ReverseConnectHost != null)
+                    {
+                        return reverseConnectInfo.ReverseConnectHost.IsClientChannelsLimitReached();
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Get waiting connections
+        /// </summary>
+        /// <returns></returns>
+        public List<TcpConnectionWaitingEventArgs> GetWaitingConnections()
+        {
+            List<TcpConnectionWaitingEventArgs> waitingConnections = new List<TcpConnectionWaitingEventArgs>();
+
+            lock (m_lock)
+            {
+                foreach (var host in m_endpointUrls)
+                {
+                    ReverseConnectInfo reverseConnectInfo = host.Value;
+                    if (reverseConnectInfo != null && reverseConnectInfo.ReverseConnectHost != null)
+                    {
+                        waitingConnections.AddRange(reverseConnectInfo.ReverseConnectHost.GetWaitingConnections());
+                    }
+
+                }
+
+            }
+
+            return waitingConnections;
+        }
+
+        /// <summary>
+        /// Get waiting connection for a specified server Uri based on client endpoint Uri
+        /// </summary>
+        /// <param name="clientEndpointUri"></param>
+        /// <param name="serverUri"></param>
+        /// <param name="serverApplicationUri"></param>
+        /// <returns></returns>
+        public TcpConnectionWaitingEventArgs? GetWaitingConnection(Uri clientEndpointUri, Uri serverUri, string serverApplicationUri)
+        {
+            lock (m_lock)
+            {
+                foreach (var host in m_endpointUrls)
+                {
+                    ReverseConnectInfo reverseConnectInfo = host.Value;
+                    if (reverseConnectInfo != null && reverseConnectInfo.ReverseConnectHost != null)
+                    {
+                        if (reverseConnectInfo.ReverseConnectHost.Url == clientEndpointUri)
+                        {
+                            return reverseConnectInfo.ReverseConnectHost.GetWaitingConnection(clientEndpointUri, serverUri, serverApplicationUri);
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// Get waiting connection for a specified server Uri
+        /// </summary>
+        /// <param name="serverUri"></param>
+        /// <param name="serverApplicationUri"></param>
+        /// <returns></returns>
+        public TcpConnectionWaitingEventArgs? GetWaitingConnection(Uri serverUri, string? serverApplicationUri)
+        {
+            lock (m_lock)
+            {
+                foreach (var host in m_endpointUrls)
+                {
+                    ReverseConnectInfo reverseConnectInfo = host.Value;
+                    if (reverseConnectInfo != null && reverseConnectInfo.ReverseConnectHost != null)
+                    {
+                        TcpConnectionWaitingEventArgs connection =
+                            reverseConnectInfo.ReverseConnectHost.GetWaitingConnection(
+                                reverseConnectInfo.ReverseConnectHost.Url, serverUri, serverApplicationUri);
+                        if (connection != null)
+                        {
+                            return connection;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>
         /// Called before the server stops
         /// </summary>
         private void StopService()
@@ -680,10 +821,25 @@ namespace Opc.Ua.Client
             try
             {
                 m_endpointUrls[endpointUrl] = info;
-                reverseConnectHost.CreateListener(
+                if (HasReverseConnectParameters)
+                {
+                    reverseConnectHost.CreateListener(
+                       endpointUrl,
+                       new ConnectionWaitingHandlerAsync(OnConnectionWaitingAsync),
+                       new EventHandler<ConnectionStatusEventArgs>(OnConnectionStatusChanged),
+                       m_maxClientChannels,
+                       m_maxAnonymousConnections,
+                       m_maxWaitingConnections,
+                       m_restrictToSingleInterface,
+                       m_singleNetworkInterfaceIPAddress);
+                }
+                else
+                {
+                    reverseConnectHost.CreateListener(
                     endpointUrl,
                     new ConnectionWaitingHandlerAsync(OnConnectionWaitingAsync),
                     new EventHandler<ConnectionStatusEventArgs>(OnConnectionStatusChanged));
+                }
             }
             catch (ArgumentException ae)
             {
@@ -847,5 +1003,34 @@ namespace Opc.Ua.Client
         private readonly List<Registration> m_registrations;
         private readonly Lock m_registrationsLock = new();
         private CancellationTokenSource m_cts;
+
+        /// <summary>
+        /// the sum of all channels available for channel connections
+        /// default: 10 (should be enough for 2 servers)
+        /// </summary>
+        private uint m_maxClientChannels = 0;
+
+        /// <summary>
+        /// the sum of all anonymous connections waiting for a RHE (reverse hello)
+        /// default: 2 (should be enough for 2 servers - each should send RHE before opening a new socket)
+        /// </summary>
+        private uint m_maxAnonymousConnections = 0;
+
+        /// <summary>
+        /// a number of waiting connection for every configured server (i.e. RHE already processed)
+        /// default (if not configured): 5 per server
+        /// </summary>
+        private uint m_maxWaitingConnections = 0;
+
+        /// <summary>
+        /// Restriction To Single Network Interface flag
+        /// default: false
+        /// </summary>
+        private bool m_restrictToSingleInterface = false;
+
+        /// <summary>
+        /// single network interface IP Address
+        /// </summary>
+        private string m_singleNetworkInterfaceIPAddress = string.Empty;
     }
 }
